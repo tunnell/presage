@@ -61,8 +61,8 @@ pub enum Error<S: std::error::Error> {
     UnknownGroup,
     #[error("unknown recipient")]
     UnknownRecipient,
-    #[error("timeout: {0}")]
-    Timeout(#[from] tokio::time::error::Elapsed),
+    #[error("timeout")]
+    Timeout, // Stage 7: was `Timeout(#[from] tokio::time::error::Elapsed)`. Now a unit variant; callers map their own timeout errors via `.map_err(|_| Error::Timeout)`.
     #[error("store error: {0}")]
     Store(S),
     #[error("push challenge required (not implemented)")]

@@ -50,7 +50,9 @@ use libsignal_service::{
 use rand::rng;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use tokio::sync::Mutex;
+// Stage 7: was `use tokio::sync::Mutex;`. async-lock::Mutex is a drop-in
+// replacement for the methods presage uses (lock().await held across awaits).
+use async_lock::Mutex;
 use tracing::{debug, error, info, trace, warn};
 use url::Url;
 
@@ -721,7 +723,7 @@ impl<S: Store> Manager<S, Registered> {
                                                 let mut message_sender =
                                                     state.message_sender.clone();
                                                 let aci = state.service_ids.aci();
-                                                tokio::task::spawn_local(async move {
+                                                crate::runtime::spawn_detached(async move {
                                                     let result = message_sender
                                                     .send_contact_details(
                                                         &ServiceId::Aci(aci),
@@ -760,7 +762,7 @@ impl<S: Store> Manager<S, Registered> {
                                                     .master_key
                                                     .as_ref()
                                                     .map(|m| m.inner.to_vec());
-                                                tokio::task::spawn_local(async move {
+                                                crate::runtime::spawn_detached(async move {
                                                     let result = message_sender.send_sync_message(SyncMessage {
                                                         keys: Some(libsignal_service::content::sync_message::Keys {
                                                             master,
@@ -779,7 +781,7 @@ impl<S: Store> Manager<S, Registered> {
                                                 warn!("storing blocked user is not implemented yet! we will not report blocked users to the device requesting the sync.");
                                                 let mut message_sender =
                                                     state.message_sender.clone();
-                                                tokio::task::spawn_local(async move {
+                                                crate::runtime::spawn_detached(async move {
                                                     let result = message_sender.send_sync_message(SyncMessage {
                                                     blocked: Some(libsignal_service::content::sync_message::Blocked {
                                                         numbers: vec![],
@@ -848,7 +850,7 @@ impl<S: Store> Manager<S, Registered> {
                                                     let operation = operation.clone();
 
                                                     // download stickers in the background
-                                                    tokio::spawn(async move {
+                                                    crate::runtime::spawn_detached(async move {
                                                         match download_sticker_pack(
                                                             store,
                                                             unidentified_websocket,
@@ -1378,18 +1380,16 @@ impl<S: Store> Manager<S, Registered> {
 
         let key: [u8; 64] = attachment_pointer.key().try_into()?;
 
-        // Offload decryption of large attachments to another thread.
-        // Chose arbitrary threshold here.
-        const DECRYPT_IN_THREAD_THRESHOLD: usize = 100 * 1024;
-        if ciphertext.len() > DECRYPT_IN_THREAD_THRESHOLD {
-            ciphertext = tokio::task::spawn_blocking(move || {
-                decrypt_in_place(key, &mut ciphertext).map(|_| ciphertext)
-            })
-            .await
-            .expect("decryption in another thread")?;
-        } else {
-            decrypt_in_place(key, &mut ciphertext)?;
-        };
+        // Stage 7 (Xous fork): inlined the decrypt. Upstream uses
+        // `tokio::task::spawn_blocking` to offload large attachment
+        // decrypts to a blocking-threadpool. On Xous we run on a
+        // single-threaded LocalExecutor; spawn_blocking would need a
+        // separate worker thread plus a channel — overkill for a
+        // CPU-bound op that doesn't yield. Inline keeps the code simple
+        // and correct; if profiling shows the receive loop is starved
+        // by big attachment decrypts, revisit by adding a `blocking`
+        // crate-style helper. Per docs/REPORT.md Decision 2.
+        decrypt_in_place(key, &mut ciphertext)?;
 
         if let Some(len) = plaintext_len {
             if len < ciphertext.len() {
@@ -1866,7 +1866,7 @@ async fn save_message<S: Store>(
                 let store_inner = store.clone();
                 let websocket_inner = identified_websocket.clone();
                 let data_message_inner = data_message.clone();
-                tokio::spawn(async move {
+                crate::runtime::spawn_detached(async move {
                     if let Err(error) = upsert_contact_from_profile(
                         store_inner,
                         websocket_inner,
