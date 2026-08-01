@@ -1060,7 +1060,7 @@ impl<S: Store> Manager<S, Registered> {
                                 debug!("device does not have the needed keys; requesting from primary device");
 
                                 let mut message_sender = state.message_sender.clone();
-                                tokio::task::spawn_local(async move {
+                                crate::runtime::spawn_detached(async move {
                                     let result = message_sender
                                         .send_sync_message(SyncMessage {
                                             request: Some(sync_message::Request {
