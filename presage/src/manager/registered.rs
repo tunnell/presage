@@ -12,22 +12,18 @@ use libsignal_service::{
     encrypt_device_name,
     groups_v2::{decrypt_group, GroupsManager, InMemoryCredentialsCache},
     messagepipe::{Incoming, MessagePipe, ServiceCredentials},
-    prelude::{MasterKey, MessageSenderError, ProtobufMessage, Uuid},
+    prelude::{MasterKey, MessageSenderError, Uuid},
     profile_cipher::ProfileCipher,
     proto::{
-        data_message::Delete,
-        sync_message::{self, sticker_pack_operation, StickerPackOperation},
-        AttachmentPointer, DataMessage, EditMessage, GroupContextV2, NullMessage, SyncMessage,
-        Verified,
+        data_message::Delete, sync_message, AttachmentPointer, DataMessage, EditMessage,
+        GroupContextV2, NullMessage, SyncMessage, Verified,
     },
     protocol::{
         Aci, DeviceId, IdentityKeyStore, SenderCertificate, ServiceId, ServiceIdKind, Username,
     },
-    provisioning::ProvisioningError,
     push_service::{PushService, ServiceIds, DEFAULT_DEVICE_ID},
     receiver::MessageReceiver,
     sender::{AttachmentSpec, AttachmentUploadError},
-    sticker_cipher::derive_key,
     unidentified_access::UnidentifiedAccess,
     websocket::{
         self,
@@ -51,10 +47,19 @@ use url::Url;
 
 #[cfg(feature = "cdsi")]
 use libsignal_service::utils::TryIntoE164;
+#[cfg(feature = "sticker-packs")]
+use libsignal_service::{
+    prelude::ProtobufMessage,
+    proto::sync_message::{sticker_pack_operation, StickerPackOperation},
+    provisioning::ProvisioningError,
+    sticker_cipher::derive_key,
+};
 
 use crate::model::contacts::Contact;
 use crate::serde::serde_profile_key;
-use crate::store::{ContentsStore, Sticker, StickerPack, StickerPackManifest, Store, Thread};
+#[cfg(feature = "sticker-packs")]
+use crate::store::{ContentsStore, Sticker, StickerPack, StickerPackManifest};
+use crate::store::{Store, Thread};
 use crate::PhoneNumber;
 use crate::{model::groups::Group, AvatarBytes, Error, Manager};
 
@@ -604,6 +609,7 @@ impl<S: Store> Manager<S, Registered> {
         struct StreamState<Receiver, Store, AciStore, PniStore> {
             store: Store,
             identified_websocket: SignalWebSocket<websocket::Identified>,
+            #[cfg_attr(not(feature = "sticker-packs"), allow(dead_code))]
             unidentified_websocket: SignalWebSocket<websocket::Unidentified>,
             encrypted_messages: Receiver,
             message_receiver: MessageReceiver,
@@ -713,6 +719,7 @@ impl<S: Store> Manager<S, Registered> {
                                         use libsignal_service::content::sync_message::request::Type as RequestType;
 
                                         match request.r#type() {
+                                            #[cfg(feature = "contacts-sync-reply")]
                                             RequestType::Contacts => {
                                                 let contacts = state
                                                     .store
@@ -833,6 +840,7 @@ impl<S: Store> Manager<S, Registered> {
                                     }
 
                                     // sticker pack operations
+                                    #[cfg(feature = "sticker-packs")]
                                     if let ContentBody::SynchronizeMessage(SyncMessage {
                                         sticker_pack_operation,
                                         ..
@@ -1301,6 +1309,7 @@ impl<S: Store> Manager<S, Registered> {
     }
 
     /// Gets the metadata of a sticker
+    #[cfg(feature = "sticker-packs")]
     pub async fn sticker_metadata(
         &mut self,
         pack_id: &[u8],
@@ -1316,6 +1325,7 @@ impl<S: Store> Manager<S, Registered> {
     }
 
     /// Installs a sticker pack and notifies other registered devices
+    #[cfg(feature = "sticker-packs")]
     pub async fn install_sticker_pack(
         &mut self,
         pack_id: &[u8],
@@ -1353,6 +1363,7 @@ impl<S: Store> Manager<S, Registered> {
     }
 
     /// Removes an installed sticker pack
+    #[cfg(feature = "sticker-packs")]
     pub async fn remove_sticker_pack(
         &mut self,
         pack_id: &[u8],
@@ -1615,6 +1626,7 @@ async fn upsert_group<S: Store>(
 }
 
 /// Download and decrypt a sticker manifest
+#[cfg(feature = "sticker-packs")]
 async fn download_sticker_pack<C: ContentsStore>(
     mut store: C,
     mut unidentified_websocket: SignalWebSocket<websocket::Unidentified>,
@@ -1667,6 +1679,7 @@ async fn download_sticker_pack<C: ContentsStore>(
 }
 
 /// Downloads and decrypts a single sticker
+#[cfg(feature = "sticker-packs")]
 async fn download_sticker<C: ContentsStore>(
     unidentified_websocket: &mut SignalWebSocket<websocket::Unidentified>,
     pack_id: &[u8],

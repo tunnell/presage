@@ -7,11 +7,15 @@ edition = "2021"
 license = "AGPL-3.0-only"
 
 [features]
-default = ["phonenumber"]
+default = ["phonenumber", "sticker-packs", "contacts-sync-reply"]
 # brings libsignal-net and all its dependencies
 cdsi = ["libsignal-service/cdsi"]
 # parsed phone numbers in the public API; without it they are plain E.164
 phonenumber = ["libsignal-service/phonenumber"]
+# download the sticker packs the primary device installs
+sticker-packs = []
+# answer another device's contacts sync request by uploading the contact list
+contacts-sync-reply = []
 
 [dependencies]
 libsignal-service = { git = "https://github.com/whisperfish/libsignal-service-rs", rev = "782c0d6bf0c4a6ab52f98d7b6d950a13f28f3020", default-features = false }
