@@ -12,7 +12,7 @@ use libsignal_service::{
     encrypt_device_name,
     groups_v2::{decrypt_group, GroupsManager, InMemoryCredentialsCache},
     messagepipe::{Incoming, MessagePipe, ServiceCredentials},
-    prelude::{phonenumber::PhoneNumber, MasterKey, MessageSenderError, ProtobufMessage, Uuid},
+    prelude::{MasterKey, MessageSenderError, ProtobufMessage, Uuid},
     profile_cipher::ProfileCipher,
     proto::{
         data_message::Delete,
@@ -29,7 +29,6 @@ use libsignal_service::{
     sender::{AttachmentSpec, AttachmentUploadError},
     sticker_cipher::derive_key,
     unidentified_access::UnidentifiedAccess,
-    utils::TryIntoE164,
     websocket::{
         self,
         account::{AccountAttributes, DeviceCapabilities, DeviceInfo, WhoAmIResponse},
@@ -50,9 +49,13 @@ use async_lock::Mutex;
 use tracing::{debug, error, info, trace, warn};
 use url::Url;
 
+#[cfg(feature = "cdsi")]
+use libsignal_service::utils::TryIntoE164;
+
 use crate::model::contacts::Contact;
 use crate::serde::serde_profile_key;
 use crate::store::{ContentsStore, Sticker, StickerPack, StickerPackManifest, Store, Thread};
+use crate::PhoneNumber;
 use crate::{model::groups::Group, AvatarBytes, Error, Manager};
 
 pub use crate::model::messages::Received;
@@ -122,9 +125,7 @@ impl Registered {
         ServiceCredentials {
             aci: Some(self.data.service_ids.aci),
             pni: Some(self.data.service_ids.pni),
-            phonenumber: (&self.data.phone_number)
-                .try_into_e164()
-                .expect("valid phone number"),
+            phonenumber: crate::phone_number_to_e164(&self.data.phone_number),
             password: Some(self.data.password.clone()),
             device_id: self.data.device_id.and_then(|d| d.try_into().ok()),
         }
@@ -136,6 +137,10 @@ impl Registered {
 pub struct RegistrationData {
     pub signal_servers: SignalServers,
     pub device_name: Option<String>,
+    #[cfg_attr(
+        not(feature = "phonenumber"),
+        serde(with = "crate::serde::serde_e164_compat")
+    )]
     pub phone_number: PhoneNumber,
     #[serde(flatten)]
     pub service_ids: ServiceIds,
@@ -989,10 +994,7 @@ impl<S: Store> Manager<S, Registered> {
             .discover_contacts(lookup_request)
             .await?
             .into_iter()
-            .map(|(e164, service_id)| {
-                use libsignal_service::utils::phonenumber_from_signal;
-                (phonenumber_from_signal(&e164), service_id)
-            })
+            .map(|(e164, service_id)| (crate::phone_number_from_e164(&e164), service_id))
             .collect())
     }
 

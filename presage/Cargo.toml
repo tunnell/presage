@@ -7,14 +7,14 @@ edition = "2021"
 license = "AGPL-3.0-only"
 
 [features]
-default = []
+default = ["phonenumber"]
 # brings libsignal-net and all its dependencies
 cdsi = ["libsignal-service/cdsi"]
+# parsed phone numbers in the public API; without it they are plain E.164
+phonenumber = ["libsignal-service/phonenumber"]
 
 [dependencies]
-libsignal-service = { git = "https://github.com/whisperfish/libsignal-service-rs", rev = "782c0d6bf0c4a6ab52f98d7b6d950a13f28f3020", default-features = false, features = [
-    "phonenumber",
-] }
+libsignal-service = { git = "https://github.com/whisperfish/libsignal-service-rs", rev = "782c0d6bf0c4a6ab52f98d7b6d950a13f28f3020", default-features = false }
 
 base64 = "0.22"
 futures = "0.3"

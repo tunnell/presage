@@ -13,6 +13,37 @@ pub use libsignal_service::proto;
 pub use errors::Error;
 pub use manager::Manager;
 
+/// Phone number type of the public API: parsed with the `phonenumber`
+/// feature, otherwise the plain E.164 number the service works with.
+#[cfg(feature = "phonenumber")]
+pub use libsignal_service::prelude::phonenumber::PhoneNumber;
+#[cfg(not(feature = "phonenumber"))]
+pub use libsignal_service::protocol::E164 as PhoneNumber;
+
+#[cfg(feature = "phonenumber")]
+pub(crate) fn phone_number_from_e164(e164: &libsignal_service::protocol::E164) -> PhoneNumber {
+    libsignal_service::utils::phonenumber_from_signal(e164)
+}
+
+#[cfg(not(feature = "phonenumber"))]
+pub(crate) fn phone_number_from_e164(e164: &libsignal_service::protocol::E164) -> PhoneNumber {
+    *e164
+}
+
+#[cfg(feature = "phonenumber")]
+pub(crate) fn phone_number_to_e164(
+    phone_number: &PhoneNumber,
+) -> libsignal_service::protocol::E164 {
+    libsignal_service::utils::phonenumber_to_signal(phone_number)
+}
+
+#[cfg(not(feature = "phonenumber"))]
+pub(crate) fn phone_number_to_e164(
+    phone_number: &PhoneNumber,
+) -> libsignal_service::protocol::E164 {
+    *phone_number
+}
+
 const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "-rs-", env!("CARGO_PKG_VERSION"));
 
 pub type AvatarBytes = Vec<u8>;

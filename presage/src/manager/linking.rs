@@ -8,7 +8,6 @@ use libsignal_service::protocol::IdentityKeyPair;
 use libsignal_service::provisioning::{
     link_device, NewDeviceRegistration, SecondaryDeviceProvisioning,
 };
-use libsignal_service::utils::phonenumber_from_signal;
 use rand::{
     distr::{Alphanumeric, SampleString},
     rng, RngCore,
@@ -17,6 +16,7 @@ use tracing::info;
 use url::Url;
 
 use crate::manager::registered::RegistrationData;
+use crate::phone_number_from_e164;
 use crate::store::Store;
 use crate::{Error, Manager};
 
@@ -130,7 +130,7 @@ impl<S: Store> Manager<S, Linking> {
                 let registration_data = RegistrationData {
                     signal_servers,
                     device_name: Some(device_name),
-                    phone_number: phonenumber_from_signal(&phone_number),
+                    phone_number: phone_number_from_e164(&phone_number),
                     service_ids,
                     password,
                     device_id: Some(device_id.into()),

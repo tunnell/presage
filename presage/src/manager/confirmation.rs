@@ -2,12 +2,10 @@ use std::sync::Arc;
 
 use libsignal_service::configuration::SignalServers;
 use libsignal_service::messagepipe::ServiceCredentials;
-use libsignal_service::prelude::phonenumber::PhoneNumber;
 use libsignal_service::prelude::PushService;
 use libsignal_service::protocol::IdentityKeyPair;
 use libsignal_service::provisioning::generate_registration_id;
 use libsignal_service::push_service::ServiceIds;
-use libsignal_service::utils::TryIntoE164;
 use libsignal_service::websocket::account::{AccountAttributes, DeviceCapabilities};
 use libsignal_service::websocket::registration::{RegistrationMethod, VerifyAccountResponse};
 use libsignal_service::zkgroup::profiles::ProfileKey;
@@ -17,7 +15,7 @@ use tracing::trace;
 
 use crate::manager::registered::RegistrationData;
 use crate::store::Store;
-use crate::{Error, Manager};
+use crate::{Error, Manager, PhoneNumber};
 
 use super::Registered;
 
@@ -59,7 +57,7 @@ impl<S: Store> Manager<S, Confirmation> {
         let credentials = ServiceCredentials {
             aci: None,
             pni: None,
-            phonenumber: phone_number.try_into_e164().expect("valid phone number"),
+            phonenumber: crate::phone_number_to_e164(phone_number),
             password: Some(password.clone()),
             device_id: None,
         };

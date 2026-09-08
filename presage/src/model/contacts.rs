@@ -1,11 +1,8 @@
 use bytes::Bytes;
-use libsignal_service::{
-    models::Attachment,
-    prelude::{phonenumber::PhoneNumber, Uuid},
-    proto::Verified,
-    utils::phonenumber_from_signal,
-};
+use libsignal_service::{models::Attachment, prelude::Uuid, proto::Verified};
 use serde::{Deserialize, Serialize};
+
+use crate::{phone_number_from_e164, PhoneNumber};
 
 const fn default_expire_timer_version() -> u32 {
     2
@@ -17,6 +14,10 @@ const fn default_expire_timer_version() -> u32 {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Contact {
     pub uuid: Uuid,
+    #[cfg_attr(
+        not(feature = "phonenumber"),
+        serde(with = "crate::serde::serde_e164_compat::optional")
+    )]
     pub phone_number: Option<PhoneNumber>,
     pub name: String,
     #[serde(skip)]
@@ -34,7 +35,7 @@ impl From<libsignal_service::models::Contact> for Contact {
     fn from(c: libsignal_service::models::Contact) -> Self {
         Self {
             uuid: c.uuid,
-            phone_number: c.phone_number.as_ref().map(phonenumber_from_signal),
+            phone_number: c.phone_number.as_ref().map(phone_number_from_e164),
             name: c.name,
             verified: Default::default(),
             profile_key: Default::default(),

@@ -21,6 +21,7 @@ pub enum Error<S: std::error::Error> {
     Base64Error(#[from] base64::DecodeError),
     #[error("wrong slice size: {0}")]
     TryFromSliceError(#[from] std::array::TryFromSliceError),
+    #[cfg(feature = "phonenumber")]
     #[error("phone number parsing error: {0}")]
     PhoneNumberError(#[from] libsignal_service::prelude::phonenumber::ParseError),
     #[error("UUID decoding error: {0}")]

@@ -1,14 +1,13 @@
 use std::sync::Arc;
 
 use libsignal_service::configuration::SignalServers;
-use libsignal_service::prelude::phonenumber::PhoneNumber;
 use libsignal_service::push_service::PushService;
 use libsignal_service::websocket::registration::VerificationTransport;
 use rand::distr::{Alphanumeric, SampleString};
 use tracing::trace;
 
 use crate::store::Store;
-use crate::{Error, Manager};
+use crate::{Error, Manager, PhoneNumber};
 
 use super::Confirmation;
 
