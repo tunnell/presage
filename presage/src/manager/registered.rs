@@ -608,6 +608,7 @@ impl<S: Store> Manager<S, Registered> {
             service_ids: ServiceIds,
             message_sender: MessageSender<AciStore>,
             master_key: MasterKey,
+            registration_type: RegistrationType,
         }
 
         let identified_push_service = self.identified_push_service();
@@ -622,6 +623,7 @@ impl<S: Store> Manager<S, Registered> {
 
         let store_inner = self.store.clone();
         let registration_data_inner = self.registration_data().clone();
+        let registration_type = self.registration_type();
 
         // We make a task to update the account attributes and refresh pre keys as needed that will
         // only yield a value if one of the two operations fail (stop signal).
@@ -629,11 +631,16 @@ impl<S: Store> Manager<S, Registered> {
         // This is necessary because in this context, we can't do the classic tokio::spawn with a
         // oneshot::channel() or CancellationToken because of !Send constraints in the Store.
         let refresh_registration_task = async move {
-            if let Err(error) =
-                set_account_attributes(&mut account_manager, &store_inner, &registration_data_inner)
-                    .await
-            {
-                error!(%error, "failed to set account attributes, this is problematic and should never happen!");
+            if registration_type == RegistrationType::Primary {
+                if let Err(error) = set_account_attributes(
+                    &mut account_manager,
+                    &store_inner,
+                    &registration_data_inner,
+                )
+                .await
+                {
+                    error!(%error, "failed to set account attributes, this is problematic and should never happen!");
+                }
             }
 
             if let Err(error) = register_pre_keys(&store_inner, &mut account_manager).await {
@@ -658,6 +665,7 @@ impl<S: Store> Manager<S, Registered> {
             service_ids: self.state.data.service_ids.clone(),
             message_sender: self.new_message_sender().await?,
             master_key: self.master_key().await?,
+            registration_type: self.registration_type(),
         };
 
         debug!("starting to consume incoming message stream");
@@ -710,6 +718,11 @@ impl<S: Store> Manager<S, Registered> {
                                         use libsignal_service::content::sync_message::request::Type as RequestType;
 
                                         match request.r#type() {
+                                            t if state.registration_type
+                                                != RegistrationType::Primary =>
+                                            {
+                                                debug!(type = ?t, "ignoring sync request as a secondary device")
+                                            }
                                             RequestType::Contacts => {
                                                 let contacts = state
                                                     .store
