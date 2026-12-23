@@ -850,6 +850,12 @@ impl<S: Store> Manager<S, Registered> {
                                     {
                                         for operation in sticker_pack_operation {
                                             match operation.r#type() {
+                                                sticker_pack_operation::Type::Install
+                                                    if state.registration_type
+                                                        != RegistrationType::Primary =>
+                                                {
+                                                    debug!("ignoring sticker pack as a secondary device")
+                                                }
                                                 sticker_pack_operation::Type::Install => {
                                                     let store = state.store.clone();
                                                     let unidentified_websocket =
