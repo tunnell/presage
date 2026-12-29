@@ -24,7 +24,7 @@ use libsignal_service::{
         Aci, DeviceId, IdentityKeyStore, SenderCertificate, ServiceId, ServiceIdKind, Username,
     },
     provisioning::ProvisioningError,
-    push_service::{PushService, ServiceIds, DEFAULT_DEVICE_ID},
+    push_service::{PushService, ServiceError, ServiceIds, DEFAULT_DEVICE_ID},
     receiver::MessageReceiver,
     sender::{AttachmentSpec, AttachmentUploadError},
     sticker_cipher::derive_key,
@@ -596,13 +596,13 @@ impl<S: Store> Manager<S, Registered> {
     pub async fn receive_messages(
         &mut self,
     ) -> Result<impl Stream<Item = Received>, Error<S::Error>> {
-        self.receive_messages_with(AckHandle::ack, || ()).await
+        self.receive_messages_with(AckHandle::ack, |_| ()).await
     }
 
     pub async fn receive_messages_with(
         &mut self,
         arrived: impl Fn(AckHandle),
-        handled: impl Fn(),
+        handled: impl Fn(Result<(), ServiceError>),
     ) -> Result<impl Stream<Item = Received>, Error<S::Error>> {
         struct StreamState<Receiver, Store, AciStore, PniStore, Arrived, Handled> {
             arrived: Arrived,
@@ -685,7 +685,7 @@ impl<S: Store> Manager<S, Registered> {
         let incoming_messages_stream = futures::stream::unfold(init, |mut state| {
             async move {
                 loop {
-                    (state.handled)();
+                    (state.handled)(Ok(()));
                     match state.encrypted_messages.next().await {
                         Some(Ok(Incoming::Envelope { envelope, ack })) => {
                             (state.arrived)(ack);
@@ -979,6 +979,7 @@ impl<S: Store> Manager<S, Registered> {
                                 }
                                 Err(error) => {
                                     error!(%error, "error opening envelope, message will be skipped!");
+                                    (state.handled)(Err(error));
                                 }
                             }
                         }
