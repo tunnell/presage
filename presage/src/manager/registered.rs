@@ -16,9 +16,10 @@ use libsignal_service::{
     profile_cipher::ProfileCipher,
     proto::{
         data_message::Delete,
+        receipt_message,
         sync_message::{self, sticker_pack_operation, StickerPackOperation},
-        AttachmentPointer, DataMessage, EditMessage, GroupContextV2, NullMessage, SyncMessage,
-        Verified,
+        AttachmentPointer, DataMessage, EditMessage, Envelope, GroupContextV2, NullMessage,
+        ReceiptMessage, SyncMessage, Verified,
     },
     protocol::{
         Aci, DeviceId, IdentityKeyStore, SenderCertificate, ServiceId, ServiceIdKind, Username,
@@ -689,6 +690,17 @@ impl<S: Store> Manager<S, Registered> {
                     match state.encrypted_messages.next().await {
                         Some(Ok(Incoming::Envelope { envelope, ack })) => {
                             (state.arrived)(ack);
+                            if envelope.is_receipt() {
+                                match server_receipt(&envelope) {
+                                    Some(content) => {
+                                        return Some((Received::Content(Box::new(content)), state))
+                                    }
+                                    None => {
+                                        warn!("server receipt with no sender, ignoring");
+                                        continue;
+                                    }
+                                }
+                            }
                             let envelope = {
                                 // the permit is released at the end of the block (impl Drop)
                                 match envelope.parse_destination_service_id() {
@@ -1733,6 +1745,27 @@ async fn download_sticker<C: ContentsStore>(
     decrypt_in_place(key, &mut ciphertext)?;
 
     Ok(ciphertext)
+}
+
+fn server_receipt(envelope: &Envelope) -> Option<Content> {
+    let receipt = ReceiptMessage {
+        r#type: Some(receipt_message::Type::Delivery.into()),
+        timestamp: vec![envelope.timestamp()],
+    };
+    let metadata = Metadata {
+        sender: envelope.parse_source_service_id()?,
+        destination: envelope.parse_destination_service_id()?,
+        sender_device: envelope.source_device().try_into().ok()?,
+        timestamp: envelope.timestamp(),
+        needs_receipt: false,
+        unidentified_sender: false,
+        was_plaintext: false,
+        server_guid: envelope.parse_server_guid(),
+    };
+    Some(Content {
+        metadata,
+        body: ContentBody::ReceiptMessage(receipt),
+    })
 }
 
 /// Save a message into the store.
