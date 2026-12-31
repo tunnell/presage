@@ -11,7 +11,7 @@ use libsignal_service::{
     content::{Content, ContentBody, DataMessageFlags, Metadata},
     encrypt_device_name,
     groups_v2::{decrypt_group, GroupsManager, InMemoryCredentialsCache},
-    messagepipe::{Incoming, MessagePipe, ServiceCredentials},
+    messagepipe::{AckHandle, Incoming, MessagePipe, ServiceCredentials},
     prelude::{phonenumber::PhoneNumber, MasterKey, MessageSenderError, ProtobufMessage, Uuid},
     profile_cipher::ProfileCipher,
     proto::{
@@ -596,7 +596,17 @@ impl<S: Store> Manager<S, Registered> {
     pub async fn receive_messages(
         &mut self,
     ) -> Result<impl Stream<Item = Received>, Error<S::Error>> {
-        struct StreamState<Receiver, Store, AciStore, PniStore> {
+        self.receive_messages_with(AckHandle::ack, || ()).await
+    }
+
+    pub async fn receive_messages_with(
+        &mut self,
+        arrived: impl Fn(AckHandle),
+        handled: impl Fn(),
+    ) -> Result<impl Stream<Item = Received>, Error<S::Error>> {
+        struct StreamState<Receiver, Store, AciStore, PniStore, Arrived, Handled> {
+            arrived: Arrived,
+            handled: Handled,
             store: Store,
             identified_websocket: SignalWebSocket<websocket::Identified>,
             unidentified_websocket: SignalWebSocket<websocket::Unidentified>,
@@ -654,6 +664,8 @@ impl<S: Store> Manager<S, Registered> {
         let encrypted_messages = MessagePipe::from_socket(identified_websocket.clone());
 
         let init = StreamState {
+            arrived,
+            handled,
             store: self.store.clone(),
             identified_websocket,
             unidentified_websocket: self.unidentified_websocket().await?,
@@ -673,8 +685,10 @@ impl<S: Store> Manager<S, Registered> {
         let incoming_messages_stream = futures::stream::unfold(init, |mut state| {
             async move {
                 loop {
+                    (state.handled)();
                     match state.encrypted_messages.next().await {
-                        Some(Ok(Incoming::Envelope(envelope))) => {
+                        Some(Ok(Incoming::Envelope { envelope, ack })) => {
+                            (state.arrived)(ack);
                             let envelope = {
                                 // the permit is released at the end of the block (impl Drop)
                                 match ServiceId::parse_from_service_id_string(
