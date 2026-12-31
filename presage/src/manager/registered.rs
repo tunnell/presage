@@ -1805,9 +1805,15 @@ async fn save_message<S: Store>(
                 }),
             ..
         }) => {
+            let sender = message.metadata.sender;
+            if let Some(contact) = contact_with_timer(&thread, sender, data_message) {
+                if store.contact_by_id(&sender).await?.is_none() {
+                    store.save_contact(&contact).await?;
+                }
+            }
+
             // update recipient profile key if changed
             if let Some(profile_key_bytes) = profile_key.clone().and_then(|p| p.try_into().ok()) {
-                let sender = message.metadata.sender;
                 let profile_key = ProfileKey::create(profile_key_bytes);
                 debug!(sender = %sender.service_id_string(), "inserting profile key for");
 
@@ -1819,11 +1825,13 @@ async fn save_message<S: Store>(
                 let store_inner = store.clone();
                 let websocket_inner = identified_websocket.clone();
                 let data_message_inner = data_message.clone();
+                let thread_inner = thread.clone();
                 crate::runtime::spawn_detached(async move {
                     if let Err(error) = upsert_contact_from_profile(
                         store_inner,
                         websocket_inner,
                         &data_message_inner,
+                        &thread_inner,
                         sender,
                         profile_key,
                     )
@@ -1934,14 +1942,58 @@ async fn save_message<S: Store>(
     Ok(())
 }
 
+fn contact_with_timer(
+    thread: &Thread,
+    sender: ServiceId,
+    data_message: &DataMessage,
+) -> Option<Contact> {
+    if *thread != Thread::Contact(sender) {
+        return None;
+    }
+    Some(Contact {
+        uuid: sender.aci()?.into(),
+        phone_number: None,
+        name: String::new(),
+        verified: Verified::default(),
+        profile_key: data_message
+            .profile_key
+            .clone()
+            .filter(|key| key.len() == 32)?,
+        expire_timer: data_message.expire_timer.filter(|timer| *timer > 0)?,
+        expire_timer_version: data_message.expire_timer_version.unwrap_or(1),
+        inbox_position: 0,
+        avatar: None,
+    })
+}
+
+fn timer_to_save(
+    stored: Option<Contact>,
+    thread: &Thread,
+    sender: ServiceId,
+    data_message: &DataMessage,
+) -> (u32, u32) {
+    match stored {
+        Some(contact) => (contact.expire_timer, contact.expire_timer_version),
+        None if *thread == Thread::Contact(sender) => (
+            data_message.expire_timer.unwrap_or_default(),
+            data_message.expire_timer_version.unwrap_or(1),
+        ),
+        None => (0, 0),
+    }
+}
+
 async fn upsert_contact_from_profile<S: Store>(
     mut store: S,
     mut identified_websocket: SignalWebSocket<websocket::Identified>,
     data_message: &DataMessage,
+    thread: &Thread,
     sender: ServiceId,
     profile_key: ProfileKey,
 ) -> Result<(), Error<<S as Store>::Error>> {
-    if store.contact_by_id(&sender).await?.is_none()
+    if store
+        .contact_by_id(&sender)
+        .await?
+        .is_none_or(|c| c.name.is_empty() && !c.profile_key.is_empty())
         || store
             .profile_key(&sender)
             .await?
@@ -1955,6 +2007,9 @@ async fn upsert_contact_from_profile<S: Store>(
             let profile_cipher = ProfileCipher::new(profile_key);
             let decrypted_profile = profile_cipher.decrypt(encrypted_profile)?;
 
+            let stored = store.contact_by_id(&sender).await?;
+            let (expire_timer, expire_timer_version) =
+                timer_to_save(stored, thread, sender, data_message);
             let contact = Contact {
                 uuid: sender_uuid,
                 phone_number: None,
@@ -1970,8 +2025,8 @@ async fn upsert_contact_from_profile<S: Store>(
                     })
                     .unwrap_or_default(),
                 profile_key: profile_key.bytes.to_vec(),
-                expire_timer: data_message.expire_timer.unwrap_or_default(),
-                expire_timer_version: data_message.expire_timer_version.unwrap_or(1),
+                expire_timer,
+                expire_timer_version,
                 inbox_position: 0,
                 avatar: None,
                 verified: Verified::default(),
@@ -2044,4 +2099,88 @@ async fn register_pre_keys<S: Store>(
 
     trace!("registered pre keys");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NEWCOMER: Uuid = Uuid::from_u128(1);
+    const OWN: Uuid = Uuid::from_u128(2);
+
+    fn aci(uuid: Uuid) -> ServiceId {
+        Aci::from(uuid).into()
+    }
+
+    fn timed() -> DataMessage {
+        DataMessage {
+            profile_key: Some(vec![1; 32]),
+            expire_timer: Some(60),
+            expire_timer_version: Some(3),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_timer_from_a_newcomer_makes_a_contact_with_the_profile_key() {
+        let sender = aci(NEWCOMER);
+        let contact = contact_with_timer(&Thread::Contact(sender), sender, &timed()).unwrap();
+        assert_eq!(contact.uuid, NEWCOMER);
+        assert_eq!(
+            (contact.expire_timer, contact.expire_timer_version),
+            (60, 3)
+        );
+        assert_eq!(contact.profile_key, [1; 32]);
+    }
+
+    #[test]
+    fn no_contact_is_made_without_a_timer_or_a_profile_key() {
+        let sender = aci(NEWCOMER);
+        let made = |message| contact_with_timer(&Thread::Contact(sender), sender, &message);
+        for expire_timer in [None, Some(0)] {
+            assert!(made(DataMessage {
+                expire_timer,
+                ..timed()
+            })
+            .is_none());
+        }
+        for profile_key in [None, Some(vec![]), Some(vec![1; 31])] {
+            assert!(made(DataMessage {
+                profile_key,
+                ..timed()
+            })
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn no_contact_is_made_for_a_group_or_a_copy_of_an_own_message() {
+        let of = |thread| contact_with_timer(&thread, aci(OWN), &timed());
+        assert!(of(Thread::Group([7; 32])).is_none());
+        assert!(of(Thread::Contact(aci(NEWCOMER))).is_none());
+    }
+
+    #[test]
+    fn a_profile_does_not_change_the_timer_of_a_stored_contact() {
+        let sender = aci(NEWCOMER);
+        let stored = || contact_with_timer(&Thread::Contact(sender), sender, &timed());
+        let after = |expire_timer| {
+            let message = DataMessage {
+                expire_timer,
+                ..Default::default()
+            };
+            timer_to_save(stored(), &Thread::Group([7; 32]), sender, &message)
+        };
+        assert_eq!(after(None), (60, 3));
+        assert_eq!(after(Some(5)), (60, 3));
+    }
+
+    #[test]
+    fn a_new_contact_takes_the_timer_of_its_own_conversation_only() {
+        let of = |thread, sender| timer_to_save(None, &thread, sender, &timed());
+        let newcomer = aci(NEWCOMER);
+        assert_eq!(of(Thread::Contact(newcomer), newcomer), (60, 3));
+        assert_eq!(of(Thread::Group([7; 32]), newcomer), (0, 0));
+        assert_eq!(of(Thread::Contact(newcomer), aci(OWN)), (0, 0));
+    }
 }
