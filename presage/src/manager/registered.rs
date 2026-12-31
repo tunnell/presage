@@ -1057,6 +1057,7 @@ impl<S: Store> Manager<S, Registered> {
         message: impl Into<ContentBody>,
         timestamp: u64,
     ) -> Result<(), Error<S::Error>> {
+        let mut identified_websocket = self.identified_websocket(false).await?;
         let mut sender = self.new_message_sender().await?;
         let recipient = recipient.into();
 
@@ -1122,7 +1123,13 @@ impl<S: Store> Manager<S, Registered> {
             body: content_body,
         };
 
-        if let Err(error) = self.save_sent_message(content, thread).await {
+        let saved = save_message(
+            &mut self.store,
+            &mut identified_websocket,
+            content,
+            Some(thread),
+        );
+        if let Err(error) = saved.await {
             error!(%error, "a message was sent but not saved");
         }
 
@@ -1133,21 +1140,6 @@ impl<S: Store> Manager<S, Registered> {
         let mut sender = self.new_message_sender().await?;
         sender.send_copy(copy, timestamp).await?;
         Ok(())
-    }
-
-    async fn save_sent_message(
-        &mut self,
-        content: Content,
-        thread: Thread,
-    ) -> Result<(), Error<S::Error>> {
-        let mut identified_websocket = self.identified_websocket(false).await?;
-        save_message(
-            &mut self.store,
-            &mut identified_websocket,
-            content,
-            Some(thread),
-        )
-        .await
     }
 
     /// Uploads one attachment prior to linking them in a message.
