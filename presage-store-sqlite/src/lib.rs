@@ -12,6 +12,8 @@ use sqlx::{
     sqlite::{SqliteJournalMode, SqliteSynchronous},
 };
 
+#[cfg(test)]
+mod contact_list_test;
 mod content;
 mod data;
 mod error;

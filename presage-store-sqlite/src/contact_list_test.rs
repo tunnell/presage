@@ -1,0 +1,280 @@
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use async_channel::unbounded;
+use async_executor::LocalExecutor;
+use base64::prelude::*;
+use futures::StreamExt;
+use presage::libsignal_service::attachment_cipher::encrypt_in_place;
+use presage::libsignal_service::prelude::{ProtobufMessage, Uuid, phonenumber};
+use presage::libsignal_service::protocol::*;
+use presage::libsignal_service::transport::{
+    self, BasicAuth, HeaderMap, HttpClient, HttpError, HttpRequest, HttpResponse, StatusCode,
+    WebSocketChannels, WsFrame,
+};
+use presage::manager::Manager;
+use presage::model::{contacts::Contact, messages::Received};
+use presage::proto::{
+    AttachmentPointer, ContactDetails, Content, Envelope, SyncMessage, WebSocketMessage,
+    WebSocketRequestMessage, WebSocketResponseMessage, attachment_pointer::AttachmentIdentifier,
+    envelope, sync_message, web_socket_message::Type,
+};
+use presage::store::{ContentsStore, StateStore, Store};
+
+use crate::{OnNewIdentity, SqliteStore};
+
+const OWN: Uuid = Uuid::from_u128(1);
+const OWN_NUMBER: Uuid = Uuid::from_u128(2);
+const KNOWN: Uuid = Uuid::from_u128(3);
+const LISTED: Uuid = Uuid::from_u128(4);
+
+struct FakeServer {
+    envelope: Vec<u8>,
+    contact_list: Vec<u8>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl HttpClient for FakeServer {
+    async fn execute(&self, _: HttpRequest) -> Result<HttpResponse, HttpError> {
+        Ok(HttpResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: self.contact_list.clone(),
+        })
+    }
+
+    async fn connect_websocket(
+        &self,
+        _: url::Url,
+        _: HeaderMap,
+        auth: Option<BasicAuth>,
+    ) -> Result<WebSocketChannels, HttpError> {
+        let (outgoing, from_client) = unbounded();
+        let (to_client, incoming) = unbounded();
+        if auth.is_some() {
+            let request = WebSocketRequestMessage {
+                verb: Some("PUT".into()),
+                path: Some("/api/v1/message".into()),
+                id: Some(1),
+                body: Some(self.envelope.clone()),
+                ..Default::default()
+            };
+            let message = WebSocketMessage {
+                r#type: Some(Type::Request.into()),
+                request: Some(request),
+                ..Default::default()
+            };
+            let frame = WsFrame::Binary(message.encode_to_vec());
+            to_client.try_send(Ok(frame)).unwrap();
+        }
+        presage::spawn_detached(async move {
+            while let Ok(frame) = from_client.recv().await {
+                let WsFrame::Binary(frame) = frame else {
+                    continue;
+                };
+                let message = WebSocketMessage::decode(&frame[..]).unwrap();
+                let Some(request) = message.request else {
+                    continue;
+                };
+                let response = WebSocketResponseMessage {
+                    id: request.id,
+                    status: Some(200),
+                    body: Some(br#"{"count":100,"pqCount":100}"#.to_vec()),
+                    ..Default::default()
+                };
+                let message = WebSocketMessage {
+                    r#type: Some(Type::Response.into()),
+                    response: Some(response),
+                    ..Default::default()
+                };
+                let frame = WsFrame::Binary(message.encode_to_vec());
+                if to_client.send(Ok(frame)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(WebSocketChannels { outgoing, incoming })
+    }
+}
+
+async fn linked_store() -> SqliteStore {
+    let mut rng = rand::rng();
+    let mut store = SqliteStore::open(":memory:", OnNewIdentity::Trust)
+        .await
+        .unwrap();
+    let registration = serde_json::json!({
+        "signal_servers": "Production", "device_name": "test",
+        "phone_number": phonenumber::parse(None, "+15555550100").unwrap(),
+        "uuid": OWN, "pni": OWN_NUMBER,
+        "password": "test", "device_id": 2, "registration_id": 1, "pni_registration_id": 2,
+        "profile_key": BASE64_STANDARD.encode([0u8; 32]),
+    });
+    let registration = serde_json::from_str(&registration.to_string()).unwrap();
+    store.save_registration_data(&registration).await.unwrap();
+    let pair = IdentityKeyPair::generate(&mut rng);
+    store.set_aci_identity_key_pair(pair).await.unwrap();
+    let pair = IdentityKeyPair::generate(&mut rng);
+    store.set_pni_identity_key_pair(pair).await.unwrap();
+    let (root, server, own) = (
+        KeyPair::generate(&mut rng),
+        KeyPair::generate(&mut rng),
+        KeyPair::generate(&mut rng),
+    );
+    let server_certificate =
+        ServerCertificate::new(1, server.public_key, &root.private_key, &mut rng).unwrap();
+    let certificate = SenderCertificate::new(
+        OWN.to_string(),
+        None,
+        own.public_key,
+        DeviceId::new(2).unwrap(),
+        Timestamp::from_epoch_millis(4_000_000_000_000),
+        server_certificate,
+        &server.private_key,
+        &mut rng,
+    )
+    .unwrap();
+    store.save_sender_certificate(&certificate).await.unwrap();
+    store
+}
+
+async fn from_the_phone(store: &SqliteStore, content: Content) -> Vec<u8> {
+    let mut rng = rand::rng();
+    let now = SystemTime::now();
+    let mut own_keys = store.aci_protocol_store();
+    let identity = own_keys.get_identity_key_pair().await.unwrap();
+    let pair = KeyPair::generate(&mut rng);
+    let signature = identity
+        .private_key()
+        .calculate_signature(&pair.public_key.serialize(), &mut rng)
+        .unwrap();
+    let signed =
+        SignedPreKeyRecord::new(1.into(), Timestamp::from_epoch_millis(0), &pair, &signature);
+    let kyber =
+        KyberPreKeyRecord::generate(kem::KeyType::Kyber1024, 1.into(), identity.private_key())
+            .unwrap();
+    own_keys
+        .save_signed_pre_key(1.into(), &signed)
+        .await
+        .unwrap();
+    own_keys.save_kyber_pre_key(1.into(), &kyber).await.unwrap();
+    let bundle = PreKeyBundle::new(
+        1,
+        DeviceId::new(2).unwrap(),
+        None,
+        1.into(),
+        pair.public_key,
+        signature.to_vec(),
+        1.into(),
+        kyber.public_key().unwrap(),
+        kyber.signature().unwrap(),
+        *identity.identity_key(),
+    )
+    .unwrap();
+
+    let own = ProtocolAddress::new(OWN.to_string(), DeviceId::new(2).unwrap());
+    let phone = ProtocolAddress::new(OWN.to_string(), DeviceId::new(1).unwrap());
+    let mut keys = InMemSignalProtocolStore::new(identity, 1).unwrap();
+    let (sessions, identities) = (&mut keys.session_store, &mut keys.identity_store);
+    process_prekey_bundle(&own, sessions, identities, &bundle, now, &mut rng)
+        .await
+        .unwrap();
+    let mut text = content.encode_to_vec();
+    text.push(0x80);
+    let sealed = message_encrypt(&text, &own, &phone, sessions, identities, now, &mut rng)
+        .await
+        .unwrap();
+    let envelope = Envelope {
+        r#type: Some(envelope::Type::PrekeyBundle.into()),
+        source_service_id: Some(OWN.to_string()),
+        source_device: Some(1),
+        destination_service_id: Some(OWN.to_string()),
+        timestamp: Some(1),
+        server_timestamp: Some(1),
+        content: Some(sealed.serialize().to_vec()),
+        ..Default::default()
+    };
+    envelope.encode_to_vec()
+}
+
+async fn receive_a_list(executor: &'static LocalExecutor<'static>) {
+    let mut store = linked_store().await;
+    let known = Contact {
+        uuid: KNOWN,
+        phone_number: None,
+        name: "known".into(),
+        verified: Default::default(),
+        profile_key: vec![],
+        expire_timer: 0,
+        expire_timer_version: 1,
+        inbox_position: 0,
+        avatar: None,
+    };
+    store.save_contact(&known).await.unwrap();
+
+    let listed = ContactDetails {
+        aci: Some(LISTED.to_string()),
+        name: Some("listed".into()),
+        ..Default::default()
+    };
+    let mut contact_list = listed.encode_length_delimited_to_vec();
+    encrypt_in_place([3; 16], [4; 64], &mut contact_list);
+    let pointer = AttachmentPointer {
+        key: Some(vec![4; 64]),
+        cdn_number: Some(3),
+        attachment_identifier: Some(AttachmentIdentifier::CdnKey("list".into())),
+        ..Default::default()
+    };
+    let contacts = sync_message::Contacts {
+        blob: Some(pointer),
+        complete: Some(true),
+    };
+    let sync = SyncMessage {
+        contacts: Some(contacts),
+        ..Default::default()
+    };
+    let content = Content {
+        sync_message: Some(sync),
+        ..Default::default()
+    };
+    let envelope = from_the_phone(&store, content).await;
+
+    transport::set_http_client(Arc::new(FakeServer {
+        envelope,
+        contact_list,
+    }));
+    transport::set_task_spawner(Box::new(|task| executor.spawn(task).detach()));
+    presage::set_executor(executor);
+    let mut manager = Manager::load_registered(store.clone()).await.unwrap();
+    let messages = manager.receive_messages().await.unwrap();
+    let mut messages = std::pin::pin!(messages);
+    assert!(matches!(messages.next().await, Some(Received::Contacts)));
+
+    let mut names: Vec<_> = store
+        .contacts()
+        .await
+        .unwrap()
+        .map(|contact| contact.unwrap().name)
+        .collect();
+    names.sort();
+    assert_eq!(names, ["known", "listed"]);
+}
+
+#[test]
+fn a_contact_that_is_not_in_the_list_of_the_phone_stays() {
+    let run = || {
+        let executor: &'static LocalExecutor<'static> = Box::leak(Box::new(LocalExecutor::new()));
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let test = executor.run(receive_a_list(executor));
+                tokio::time::timeout(Duration::from_secs(60), test)
+                    .await
+                    .unwrap()
+            })
+    };
+    // an unoptimized build needs more than the 2 MiB of a test thread
+    let thread = std::thread::Builder::new().stack_size(16 << 20);
+    thread.spawn(run).unwrap().join().unwrap();
+}
