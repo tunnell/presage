@@ -1090,7 +1090,7 @@ impl<S: Store> Manager<S, Registered> {
 
         ensure_data_message_timestamp(&mut content_body, timestamp);
 
-        sender
+        let sent = sender
             .send_message(
                 &recipient,
                 unidentified_access,
@@ -1100,6 +1100,12 @@ impl<S: Store> Manager<S, Registered> {
                 online_only,
             )
             .await?;
+
+        if let Some(copy) = sent.unsent_copy {
+            if let Err(error) = self.repeat_copy(&copy, timestamp).await {
+                error!(%error, "a message was sent without a copy to the own devices");
+            }
+        }
 
         // save the message
         let content = Content {
@@ -1120,6 +1126,12 @@ impl<S: Store> Manager<S, Registered> {
             error!(%error, "a message was sent but not saved");
         }
 
+        Ok(())
+    }
+
+    async fn repeat_copy(&self, copy: &ContentBody, timestamp: u64) -> Result<(), Error<S::Error>> {
+        let mut sender = self.new_message_sender().await?;
+        sender.send_copy(copy, timestamp).await?;
         Ok(())
     }
 
