@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -6,18 +7,19 @@ use async_executor::LocalExecutor;
 use base64::prelude::*;
 use futures::StreamExt;
 use presage::libsignal_service::attachment_cipher::encrypt_in_place;
+use presage::libsignal_service::content::ContentBody;
 use presage::libsignal_service::prelude::{ProtobufMessage, Uuid, phonenumber};
 use presage::libsignal_service::protocol::*;
 use presage::libsignal_service::transport::{
     self, BasicAuth, HeaderMap, HttpClient, HttpError, HttpRequest, HttpResponse, StatusCode,
     WebSocketChannels, WsFrame,
 };
-use presage::manager::Manager;
+use presage::manager::{Manager, Registered};
 use presage::model::{contacts::Contact, messages::Received};
 use presage::proto::{
-    AttachmentPointer, ContactDetails, Content, Envelope, SyncMessage, WebSocketMessage,
-    WebSocketRequestMessage, WebSocketResponseMessage, attachment_pointer::AttachmentIdentifier,
-    envelope, sync_message, web_socket_message::Type,
+    AttachmentPointer, ContactDetails, Content, DataMessage, Envelope, SyncMessage,
+    WebSocketMessage, WebSocketRequestMessage, WebSocketResponseMessage,
+    attachment_pointer::AttachmentIdentifier, envelope, sync_message, web_socket_message::Type,
 };
 use presage::store::{ContentsStore, StateStore, Store};
 
@@ -28,9 +30,26 @@ const OWN_NUMBER: Uuid = Uuid::from_u128(2);
 const KNOWN: Uuid = Uuid::from_u128(3);
 const LISTED: Uuid = Uuid::from_u128(4);
 
+#[derive(Default)]
 struct FakeServer {
-    envelope: Vec<u8>,
+    envelopes: Vec<Vec<u8>>,
     contact_list: Vec<u8>,
+}
+
+fn request(path: &str, body: Option<Vec<u8>>) -> WsFrame {
+    let request = WebSocketRequestMessage {
+        verb: Some("PUT".into()),
+        path: Some(path.into()),
+        id: Some(1),
+        body,
+        ..Default::default()
+    };
+    let message = WebSocketMessage {
+        r#type: Some(Type::Request.into()),
+        request: Some(request),
+        ..Default::default()
+    };
+    WsFrame::Binary(message.encode_to_vec())
 }
 
 #[async_trait::async_trait(?Send)]
@@ -52,19 +71,11 @@ impl HttpClient for FakeServer {
         let (outgoing, from_client) = unbounded();
         let (to_client, incoming) = unbounded();
         if auth.is_some() {
-            let request = WebSocketRequestMessage {
-                verb: Some("PUT".into()),
-                path: Some("/api/v1/message".into()),
-                id: Some(1),
-                body: Some(self.envelope.clone()),
-                ..Default::default()
-            };
-            let message = WebSocketMessage {
-                r#type: Some(Type::Request.into()),
-                request: Some(request),
-                ..Default::default()
-            };
-            let frame = WsFrame::Binary(message.encode_to_vec());
+            for envelope in &self.envelopes {
+                let frame = request("/api/v1/message", Some(envelope.clone()));
+                to_client.try_send(Ok(frame)).unwrap();
+            }
+            let frame = request("/api/v1/queue/empty", None);
             to_client.try_send(Ok(frame)).unwrap();
         }
         presage::spawn_detached(async move {
@@ -137,7 +148,7 @@ async fn linked_store() -> SqliteStore {
     store
 }
 
-async fn from_the_phone(store: &SqliteStore, content: Content) -> Vec<u8> {
+async fn message_from(sender: Uuid, store: &SqliteStore, content: Content) -> Vec<u8> {
     let mut rng = rand::rng();
     let now = SystemTime::now();
     let mut own_keys = store.aci_protocol_store();
@@ -172,7 +183,7 @@ async fn from_the_phone(store: &SqliteStore, content: Content) -> Vec<u8> {
     .unwrap();
 
     let own = ProtocolAddress::new(OWN.to_string(), DeviceId::new(2).unwrap());
-    let phone = ProtocolAddress::new(OWN.to_string(), DeviceId::new(1).unwrap());
+    let from = ProtocolAddress::new(sender.to_string(), DeviceId::new(1).unwrap());
     let mut keys = InMemSignalProtocolStore::new(identity, 1).unwrap();
     let (sessions, identities) = (&mut keys.session_store, &mut keys.identity_store);
     process_prekey_bundle(&own, sessions, identities, &bundle, now, &mut rng)
@@ -180,12 +191,12 @@ async fn from_the_phone(store: &SqliteStore, content: Content) -> Vec<u8> {
         .unwrap();
     let mut text = content.encode_to_vec();
     text.push(0x80);
-    let sealed = message_encrypt(&text, &own, &phone, sessions, identities, now, &mut rng)
+    let sealed = message_encrypt(&text, &own, &from, sessions, identities, now, &mut rng)
         .await
         .unwrap();
     let envelope = Envelope {
         r#type: Some(envelope::Type::PrekeyBundle.into()),
-        source_service_id: Some(OWN.to_string()),
+        source_service_id: Some(sender.to_string()),
         source_device: Some(1),
         destination_service_id: Some(OWN.to_string()),
         timestamp: Some(1),
@@ -194,6 +205,17 @@ async fn from_the_phone(store: &SqliteStore, content: Content) -> Vec<u8> {
         ..Default::default()
     };
     envelope.encode_to_vec()
+}
+
+async fn manager_on(
+    executor: &'static LocalExecutor<'static>,
+    store: &SqliteStore,
+    server: FakeServer,
+) -> Manager<SqliteStore, Registered> {
+    transport::set_http_client(Arc::new(server));
+    transport::set_task_spawner(Box::new(|task| executor.spawn(task).detach()));
+    presage::set_executor(executor);
+    Manager::load_registered(store.clone()).await.unwrap()
 }
 
 async fn receive_a_list(executor: &'static LocalExecutor<'static>) {
@@ -236,15 +258,13 @@ async fn receive_a_list(executor: &'static LocalExecutor<'static>) {
         sync_message: Some(sync),
         ..Default::default()
     };
-    let envelope = from_the_phone(&store, content).await;
+    let envelope = message_from(OWN, &store, content).await;
 
-    transport::set_http_client(Arc::new(FakeServer {
-        envelope,
+    let server = FakeServer {
+        envelopes: vec![envelope],
         contact_list,
-    }));
-    transport::set_task_spawner(Box::new(|task| executor.spawn(task).detach()));
-    presage::set_executor(executor);
-    let mut manager = Manager::load_registered(store.clone()).await.unwrap();
+    };
+    let mut manager = manager_on(executor, &store, server).await;
     let messages = manager.receive_messages().await.unwrap();
     let mut messages = std::pin::pin!(messages);
     assert!(matches!(messages.next().await, Some(Received::Contacts)));
@@ -259,22 +279,109 @@ async fn receive_a_list(executor: &'static LocalExecutor<'static>) {
     assert_eq!(names, ["known", "listed"]);
 }
 
-#[test]
-fn a_contact_that_is_not_in_the_list_of_the_phone_stays() {
-    let run = || {
+fn on_big_stack<F: Future + 'static>(test: fn(&'static LocalExecutor<'static>) -> F) {
+    let run = move || {
         let executor: &'static LocalExecutor<'static> = Box::leak(Box::new(LocalExecutor::new()));
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(async {
-                let test = executor.run(receive_a_list(executor));
+                let test = executor.run(test(executor));
                 tokio::time::timeout(Duration::from_secs(60), test)
                     .await
-                    .unwrap()
+                    .unwrap();
             })
     };
     // an unoptimized build needs more than the 2 MiB of a test thread
     let thread = std::thread::Builder::new().stack_size(16 << 20);
     thread.spawn(run).unwrap().join().unwrap();
+}
+
+#[test]
+fn a_contact_that_is_not_in_the_list_of_the_phone_stays() {
+    on_big_stack(receive_a_list);
+}
+
+fn unopened(kind: envelope::Type, content: Option<Vec<u8>>) -> Vec<u8> {
+    let envelope = Envelope {
+        r#type: Some(kind.into()),
+        source_service_id: Some(KNOWN.to_string()),
+        source_device: Some(1),
+        destination_service_id: Some(OWN.to_string()),
+        timestamp: Some(2),
+        content,
+        ..Default::default()
+    };
+    envelope.encode_to_vec()
+}
+
+async fn receive_one_of_each(executor: &'static LocalExecutor<'static>) {
+    let store = linked_store().await;
+    let message = DataMessage {
+        body: Some("hi".into()),
+        timestamp: Some(1),
+        ..Default::default()
+    };
+    let content = Content {
+        data_message: Some(message),
+        ..Default::default()
+    };
+    let server = FakeServer {
+        envelopes: vec![
+            message_from(KNOWN, &store, content).await,
+            unopened(envelope::Type::Ciphertext, Some(vec![1])),
+            unopened(envelope::Type::ServerDeliveryReceipt, None),
+            vec![0xff],
+        ],
+        ..Default::default()
+    };
+    let mut manager = manager_on(executor, &store, server).await;
+    let calls = RefCell::new(vec![]);
+    let messages = manager
+        .receive_messages_with(
+            |ack| {
+                ack.ack();
+                calls.borrow_mut().push("arrived");
+            },
+            |opened| {
+                let call = opened.map_or("not opened", |()| "handled");
+                calls.borrow_mut().push(call);
+            },
+        )
+        .await
+        .unwrap();
+    let mut messages = std::pin::pin!(messages);
+    assert!(calls.borrow().is_empty());
+
+    for item in ["message", "receipt", "queue empty"] {
+        let received = match messages.next().await.unwrap() {
+            Received::QueueEmpty => "queue empty",
+            Received::Contacts => "contacts",
+            Received::Content(content) => match content.body {
+                ContentBody::DataMessage(_) => "message",
+                ContentBody::ReceiptMessage(_) => "receipt",
+                _ => "other",
+            },
+        };
+        assert_eq!(received, item);
+        calls.borrow_mut().push(item);
+    }
+    assert!(futures::poll!(messages.next()).is_pending());
+    assert_eq!(
+        *calls.borrow(),
+        [
+            ["handled", "arrived", "message"].as_slice(),
+            &["handled", "arrived", "not opened"],
+            &["handled", "arrived", "receipt"],
+            &["handled", "handled", "queue empty"],
+            &["handled"],
+        ]
+        .concat()
+    );
+}
+
+#[test]
+fn each_envelope_is_handled_after_it_arrived() {
+    on_big_stack(receive_one_of_each);
 }
