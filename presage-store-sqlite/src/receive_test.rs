@@ -8,7 +8,9 @@ use base64::prelude::*;
 use futures::StreamExt;
 use presage::libsignal_service::attachment_cipher::encrypt_in_place;
 use presage::libsignal_service::content::ContentBody;
-use presage::libsignal_service::prelude::{ProtobufMessage, Uuid, phonenumber};
+use presage::libsignal_service::prelude::{ProfileKey, ProtobufMessage, Uuid, phonenumber};
+use presage::libsignal_service::profile_cipher::ProfileCipher;
+use presage::libsignal_service::profile_name::ProfileName;
 use presage::libsignal_service::protocol::*;
 use presage::libsignal_service::transport::{
     self, BasicAuth, HeaderMap, HttpClient, HttpError, HttpRequest, HttpResponse, StatusCode,
@@ -17,7 +19,7 @@ use presage::libsignal_service::transport::{
 use presage::manager::{Manager, Registered};
 use presage::model::{contacts::Contact, messages::Received};
 use presage::proto::{
-    AttachmentPointer, ContactDetails, Content, DataMessage, Envelope, SyncMessage,
+    AttachmentPointer, ContactDetails, Content, DataMessage, Envelope, GroupContextV2, SyncMessage,
     WebSocketMessage, WebSocketRequestMessage, WebSocketResponseMessage,
     attachment_pointer::AttachmentIdentifier, envelope, sync_message, web_socket_message::Type,
 };
@@ -29,6 +31,7 @@ const OWN: Uuid = Uuid::from_u128(1);
 const OWN_NUMBER: Uuid = Uuid::from_u128(2);
 const KNOWN: Uuid = Uuid::from_u128(3);
 const LISTED: Uuid = Uuid::from_u128(4);
+const PROFILE_KEY: [u8; 32] = [1; 32];
 
 #[derive(Default)]
 struct FakeServer {
@@ -78,6 +81,18 @@ impl HttpClient for FakeServer {
             let frame = request("/api/v1/queue/empty", None);
             to_client.try_send(Ok(frame)).unwrap();
         }
+        let name = ProfileName {
+            given_name: "newcomer",
+            family_name: None,
+        };
+        let name = ProfileCipher::new(ProfileKey::create(PROFILE_KEY))
+            .encrypt_name(name, &mut rand::rng())
+            .unwrap();
+        let body = serde_json::json!({
+            "count": 100, "pqCount": 100,
+            "name": BASE64_STANDARD.encode(name), "capabilities": {},
+        });
+        let body = body.to_string().into_bytes();
         presage::spawn_detached(async move {
             while let Ok(frame) = from_client.recv().await {
                 let WsFrame::Binary(frame) = frame else {
@@ -90,7 +105,7 @@ impl HttpClient for FakeServer {
                 let response = WebSocketResponseMessage {
                     id: request.id,
                     status: Some(200),
-                    body: Some(br#"{"count":100,"pqCount":100}"#.to_vec()),
+                    body: Some(body.clone()),
                     ..Default::default()
                 };
                 let message = WebSocketMessage {
@@ -218,9 +233,8 @@ async fn manager_on(
     Manager::load_registered(store.clone()).await.unwrap()
 }
 
-async fn receive_a_list(executor: &'static LocalExecutor<'static>) {
-    let mut store = linked_store().await;
-    let known = Contact {
+fn known() -> Contact {
+    Contact {
         uuid: KNOWN,
         phone_number: None,
         name: "known".into(),
@@ -230,8 +244,12 @@ async fn receive_a_list(executor: &'static LocalExecutor<'static>) {
         expire_timer_version: 1,
         inbox_position: 0,
         avatar: None,
-    };
-    store.save_contact(&known).await.unwrap();
+    }
+}
+
+async fn receive_a_list(executor: &'static LocalExecutor<'static>) {
+    let mut store = linked_store().await;
+    store.save_contact(&known()).await.unwrap();
 
     let listed = ContactDetails {
         aci: Some(LISTED.to_string()),
@@ -384,4 +402,87 @@ async fn receive_one_of_each(executor: &'static LocalExecutor<'static>) {
 #[test]
 fn each_envelope_is_handled_after_it_arrived() {
     on_big_stack(receive_one_of_each);
+}
+
+async fn contact_after_a_message(
+    executor: &'static LocalExecutor<'static>,
+    store: &SqliteStore,
+    in_group: bool,
+    timer: u32,
+) -> Contact {
+    let group = GroupContextV2 {
+        master_key: Some(vec![9; 32]),
+        revision: Some(0),
+        ..Default::default()
+    };
+    let message = DataMessage {
+        timestamp: Some(1),
+        profile_key: Some(PROFILE_KEY.to_vec()),
+        expire_timer: Some(timer),
+        group_v2: in_group.then_some(group),
+        ..Default::default()
+    };
+    let content = Content {
+        data_message: Some(message),
+        ..Default::default()
+    };
+    let server = FakeServer {
+        envelopes: vec![message_from(KNOWN, store, content).await],
+        ..Default::default()
+    };
+    let mut manager = manager_on(executor, store, server).await;
+    let messages = manager.receive_messages().await.unwrap();
+    let mut messages = std::pin::pin!(messages);
+    assert!(matches!(messages.next().await, Some(Received::Content(_))));
+
+    let contact = loop {
+        match store.contact_by_id(&Aci::from(KNOWN).into()).await.unwrap() {
+            Some(contact) if !contact.name.is_empty() => break contact,
+            _ => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    };
+    assert_eq!(contact.name, "newcomer");
+    contact
+}
+
+async fn receive_from_a_group(executor: &'static LocalExecutor<'static>) {
+    let without_a_name = Contact {
+        name: String::new(),
+        profile_key: PROFILE_KEY.to_vec(),
+        expire_timer: 60,
+        expire_timer_version: 3,
+        ..known()
+    };
+    for (stored, timer) in [(None, (0, 0)), (Some(without_a_name), (60, 3))] {
+        let mut store = linked_store().await;
+        if let Some(contact) = stored {
+            store.save_contact(&contact).await.unwrap();
+            let key = ProfileKey::create(PROFILE_KEY);
+            store.upsert_profile_key(&KNOWN, key).await.unwrap();
+        }
+        let contact = contact_after_a_message(executor, &store, true, 3600).await;
+        assert_eq!((contact.expire_timer, contact.expire_timer_version), timer);
+    }
+}
+
+#[test]
+fn a_contact_does_not_get_the_timer_of_a_group() {
+    on_big_stack(receive_from_a_group);
+}
+
+async fn receive_from_a_group_then_in_private(executor: &'static LocalExecutor<'static>) {
+    for timer in [3600, 60] {
+        let store = linked_store().await;
+        contact_after_a_message(executor, &store, true, 3600).await;
+        let contact = contact_after_a_message(executor, &store, false, timer).await;
+        assert_eq!(
+            (contact.expire_timer, contact.expire_timer_version),
+            (timer, 1)
+        );
+    }
+}
+
+#[test]
+fn the_first_private_message_after_a_group_brings_its_timer() {
+    on_big_stack(receive_from_a_group_then_in_private);
 }
