@@ -850,6 +850,12 @@ impl<S: Store> Manager<S, Registered> {
                                     {
                                         for operation in sticker_pack_operation {
                                             match operation.r#type() {
+                                                sticker_pack_operation::Type::Install
+                                                    if state.registration_type
+                                                        != RegistrationType::Primary =>
+                                                {
+                                                    debug!("ignoring sticker pack as a secondary device")
+                                                }
                                                 sticker_pack_operation::Type::Install => {
                                                     let store = state.store.clone();
                                                     let unidentified_websocket =
@@ -1887,7 +1893,7 @@ async fn upsert_contact_from_profile<S: Store>(
                 .retrieve_profile_by_id(aci, Some(profile_key))
                 .await?;
             let profile_cipher = ProfileCipher::new(profile_key);
-            let decrypted_profile = profile_cipher.decrypt(encrypted_profile).unwrap();
+            let decrypted_profile = profile_cipher.decrypt(encrypted_profile)?;
 
             let contact = Contact {
                 uuid: sender_uuid,
