@@ -11,20 +11,21 @@ use libsignal_service::{
     content::{Content, ContentBody, DataMessageFlags, Metadata},
     encrypt_device_name,
     groups_v2::{decrypt_group, GroupsManager, InMemoryCredentialsCache},
-    messagepipe::{Incoming, MessagePipe, ServiceCredentials},
+    messagepipe::{AckHandle, Incoming, MessagePipe, ServiceCredentials},
     prelude::{phonenumber::PhoneNumber, MasterKey, MessageSenderError, ProtobufMessage, Uuid},
     profile_cipher::ProfileCipher,
     proto::{
         data_message::Delete,
+        receipt_message,
         sync_message::{self, sticker_pack_operation, StickerPackOperation},
-        AttachmentPointer, DataMessage, EditMessage, GroupContextV2, NullMessage, SyncMessage,
-        Verified,
+        AttachmentPointer, DataMessage, EditMessage, Envelope, GroupContextV2, NullMessage,
+        ReceiptMessage, SyncMessage, Verified,
     },
     protocol::{
         Aci, DeviceId, IdentityKeyStore, SenderCertificate, ServiceId, ServiceIdKind, Username,
     },
     provisioning::ProvisioningError,
-    push_service::{PushService, ServiceIds, DEFAULT_DEVICE_ID},
+    push_service::{PushService, ServiceError, ServiceIds, DEFAULT_DEVICE_ID},
     receiver::MessageReceiver,
     sender::{AttachmentSpec, AttachmentUploadError},
     sticker_cipher::derive_key,
@@ -596,7 +597,17 @@ impl<S: Store> Manager<S, Registered> {
     pub async fn receive_messages(
         &mut self,
     ) -> Result<impl Stream<Item = Received>, Error<S::Error>> {
-        struct StreamState<Receiver, Store, AciStore, PniStore> {
+        self.receive_messages_with(AckHandle::ack, |_| ()).await
+    }
+
+    pub async fn receive_messages_with(
+        &mut self,
+        arrived: impl Fn(AckHandle),
+        handled: impl Fn(Result<(), ServiceError>),
+    ) -> Result<impl Stream<Item = Received>, Error<S::Error>> {
+        struct StreamState<Receiver, Store, AciStore, PniStore, Arrived, Handled> {
+            arrived: Arrived,
+            handled: Handled,
             store: Store,
             identified_websocket: SignalWebSocket<websocket::Identified>,
             unidentified_websocket: SignalWebSocket<websocket::Unidentified>,
@@ -654,6 +665,8 @@ impl<S: Store> Manager<S, Registered> {
         let encrypted_messages = MessagePipe::from_socket(identified_websocket.clone());
 
         let init = StreamState {
+            arrived,
+            handled,
             store: self.store.clone(),
             identified_websocket,
             unidentified_websocket: self.unidentified_websocket().await?,
@@ -673,13 +686,24 @@ impl<S: Store> Manager<S, Registered> {
         let incoming_messages_stream = futures::stream::unfold(init, |mut state| {
             async move {
                 loop {
+                    (state.handled)(Ok(()));
                     match state.encrypted_messages.next().await {
-                        Some(Ok(Incoming::Envelope(envelope))) => {
+                        Some(Ok(Incoming::Envelope { envelope, ack })) => {
+                            (state.arrived)(ack);
+                            if envelope.is_receipt() {
+                                match server_receipt(&envelope) {
+                                    Some(content) => {
+                                        return Some((Received::Content(Box::new(content)), state))
+                                    }
+                                    None => {
+                                        warn!("server receipt with no sender, ignoring");
+                                        continue;
+                                    }
+                                }
+                            }
                             let envelope = {
                                 // the permit is released at the end of the block (impl Drop)
-                                match ServiceId::parse_from_service_id_string(
-                                    envelope.destination_service_id(),
-                                ) {
+                                match envelope.parse_destination_service_id() {
                                     None | Some(ServiceId::Aci(_)) => {
                                         state
                                             .service_cipher_aci
@@ -688,7 +712,7 @@ impl<S: Store> Manager<S, Registered> {
                                     }
                                     Some(ServiceId::Pni(pni)) => {
                                         if pni == state.service_ids.pni()
-                                            && envelope.source_service_id.is_none()
+                                            && envelope.parse_source_service_id().is_none()
                                         {
                                             warn!("Got a sealed sender message to our PNI? Invalid message, ignoring.");
                                             continue;
@@ -821,7 +845,6 @@ impl<S: Store> Manager<S, Registered> {
                                             .await
                                         {
                                             Ok(contacts) => {
-                                                let _ = state.store.clear_contacts().await;
                                                 info!("saving contacts");
                                                 for contact in contacts.filter_map(Result::ok) {
                                                     if let Err(error) = state
@@ -965,6 +988,7 @@ impl<S: Store> Manager<S, Registered> {
                                 }
                                 Err(error) => {
                                     error!(%error, "error opening envelope, message will be skipped!");
+                                    (state.handled)(Err(error));
                                 }
                             }
                         }
@@ -1042,6 +1066,7 @@ impl<S: Store> Manager<S, Registered> {
         message: impl Into<ContentBody>,
         timestamp: u64,
     ) -> Result<(), Error<S::Error>> {
+        let mut identified_websocket = self.identified_websocket(false).await?;
         let mut sender = self.new_message_sender().await?;
         let recipient = recipient.into();
 
@@ -1075,7 +1100,7 @@ impl<S: Store> Manager<S, Registered> {
 
         ensure_data_message_timestamp(&mut content_body, timestamp);
 
-        sender
+        let sent = sender
             .send_message(
                 &recipient,
                 unidentified_access,
@@ -1085,6 +1110,12 @@ impl<S: Store> Manager<S, Registered> {
                 online_only,
             )
             .await?;
+
+        if let Some(copy) = sent.unsent_copy {
+            if let Err(error) = self.repeat_copy(&copy, timestamp).await {
+                error!(%error, "a message was sent without a copy to the own devices");
+            }
+        }
 
         // save the message
         let content = Content {
@@ -1101,15 +1132,22 @@ impl<S: Store> Manager<S, Registered> {
             body: content_body,
         };
 
-        let mut identified_websocket = self.identified_websocket(false).await?;
-        save_message(
+        let saved = save_message(
             &mut self.store,
             &mut identified_websocket,
             content,
             Some(thread),
-        )
-        .await?;
+        );
+        if let Err(error) = saved.await {
+            error!(%error, "a message was sent but not saved");
+        }
 
+        Ok(())
+    }
+
+    async fn repeat_copy(&self, copy: &ContentBody, timestamp: u64) -> Result<(), Error<S::Error>> {
+        let mut sender = self.new_message_sender().await?;
+        sender.send_copy(copy, timestamp).await?;
         Ok(())
     }
 
@@ -1708,6 +1746,27 @@ async fn download_sticker<C: ContentsStore>(
     Ok(ciphertext)
 }
 
+fn server_receipt(envelope: &Envelope) -> Option<Content> {
+    let receipt = ReceiptMessage {
+        r#type: Some(receipt_message::Type::Delivery.into()),
+        timestamp: vec![envelope.timestamp()],
+    };
+    let metadata = Metadata {
+        sender: envelope.parse_source_service_id()?,
+        destination: envelope.parse_destination_service_id()?,
+        sender_device: envelope.source_device().try_into().ok()?,
+        timestamp: envelope.timestamp(),
+        needs_receipt: false,
+        unidentified_sender: false,
+        was_plaintext: false,
+        server_guid: envelope.parse_server_guid(),
+    };
+    Some(Content {
+        metadata,
+        body: ContentBody::ReceiptMessage(receipt),
+    })
+}
+
 /// Save a message into the store.
 /// Note that `override_thread` can be used to specify the thread the message will be stored in.
 /// This is required when storing outgoing messages, as in this case the appropriate storage place cannot be derived from the message itself.
@@ -1745,9 +1804,15 @@ async fn save_message<S: Store>(
                 }),
             ..
         }) => {
+            let sender = message.metadata.sender;
+            if let Some(contact) = contact_with_timer(&thread, sender, data_message) {
+                if store.contact_by_id(&sender).await?.is_none() {
+                    store.save_contact(&contact).await?;
+                }
+            }
+
             // update recipient profile key if changed
             if let Some(profile_key_bytes) = profile_key.clone().and_then(|p| p.try_into().ok()) {
-                let sender = message.metadata.sender;
                 let profile_key = ProfileKey::create(profile_key_bytes);
                 debug!(sender = %sender.service_id_string(), "inserting profile key for");
 
@@ -1759,11 +1824,13 @@ async fn save_message<S: Store>(
                 let store_inner = store.clone();
                 let websocket_inner = identified_websocket.clone();
                 let data_message_inner = data_message.clone();
+                let thread_inner = thread.clone();
                 crate::runtime::spawn_detached(async move {
                     if let Err(error) = upsert_contact_from_profile(
                         store_inner,
                         websocket_inner,
                         &data_message_inner,
+                        &thread_inner,
                         sender,
                         profile_key,
                     )
@@ -1874,14 +1941,58 @@ async fn save_message<S: Store>(
     Ok(())
 }
 
+fn contact_with_timer(
+    thread: &Thread,
+    sender: ServiceId,
+    data_message: &DataMessage,
+) -> Option<Contact> {
+    if *thread != Thread::Contact(sender) {
+        return None;
+    }
+    Some(Contact {
+        uuid: sender.aci()?.into(),
+        phone_number: None,
+        name: String::new(),
+        verified: Verified::default(),
+        profile_key: data_message
+            .profile_key
+            .clone()
+            .filter(|key| key.len() == 32)?,
+        expire_timer: data_message.expire_timer.filter(|timer| *timer > 0)?,
+        expire_timer_version: data_message.expire_timer_version.unwrap_or(1),
+        inbox_position: 0,
+        avatar: None,
+    })
+}
+
+fn timer_to_save(
+    stored: Option<Contact>,
+    thread: &Thread,
+    sender: ServiceId,
+    data_message: &DataMessage,
+) -> (u32, u32) {
+    match stored {
+        Some(contact) => (contact.expire_timer, contact.expire_timer_version),
+        None if *thread == Thread::Contact(sender) => (
+            data_message.expire_timer.unwrap_or_default(),
+            data_message.expire_timer_version.unwrap_or(1),
+        ),
+        None => (0, 0),
+    }
+}
+
 async fn upsert_contact_from_profile<S: Store>(
     mut store: S,
     mut identified_websocket: SignalWebSocket<websocket::Identified>,
     data_message: &DataMessage,
+    thread: &Thread,
     sender: ServiceId,
     profile_key: ProfileKey,
 ) -> Result<(), Error<<S as Store>::Error>> {
-    if store.contact_by_id(&sender).await?.is_none()
+    if store
+        .contact_by_id(&sender)
+        .await?
+        .is_none_or(|c| c.name.is_empty() && !c.profile_key.is_empty())
         || store
             .profile_key(&sender)
             .await?
@@ -1895,6 +2006,9 @@ async fn upsert_contact_from_profile<S: Store>(
             let profile_cipher = ProfileCipher::new(profile_key);
             let decrypted_profile = profile_cipher.decrypt(encrypted_profile)?;
 
+            let stored = store.contact_by_id(&sender).await?;
+            let (expire_timer, expire_timer_version) =
+                timer_to_save(stored, thread, sender, data_message);
             let contact = Contact {
                 uuid: sender_uuid,
                 phone_number: None,
@@ -1910,8 +2024,8 @@ async fn upsert_contact_from_profile<S: Store>(
                     })
                     .unwrap_or_default(),
                 profile_key: profile_key.bytes.to_vec(),
-                expire_timer: data_message.expire_timer.unwrap_or_default(),
-                expire_timer_version: data_message.expire_timer_version.unwrap_or(1),
+                expire_timer,
+                expire_timer_version,
                 inbox_position: 0,
                 avatar: None,
                 verified: Verified::default(),
@@ -1984,4 +2098,88 @@ async fn register_pre_keys<S: Store>(
 
     trace!("registered pre keys");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NEWCOMER: Uuid = Uuid::from_u128(1);
+    const OWN: Uuid = Uuid::from_u128(2);
+
+    fn aci(uuid: Uuid) -> ServiceId {
+        Aci::from(uuid).into()
+    }
+
+    fn timed() -> DataMessage {
+        DataMessage {
+            profile_key: Some(vec![1; 32]),
+            expire_timer: Some(60),
+            expire_timer_version: Some(3),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_timer_from_a_newcomer_makes_a_contact_with_the_profile_key() {
+        let sender = aci(NEWCOMER);
+        let contact = contact_with_timer(&Thread::Contact(sender), sender, &timed()).unwrap();
+        assert_eq!(contact.uuid, NEWCOMER);
+        assert_eq!(
+            (contact.expire_timer, contact.expire_timer_version),
+            (60, 3)
+        );
+        assert_eq!(contact.profile_key, [1; 32]);
+    }
+
+    #[test]
+    fn no_contact_is_made_without_a_timer_or_a_profile_key() {
+        let sender = aci(NEWCOMER);
+        let made = |message| contact_with_timer(&Thread::Contact(sender), sender, &message);
+        for expire_timer in [None, Some(0)] {
+            assert!(made(DataMessage {
+                expire_timer,
+                ..timed()
+            })
+            .is_none());
+        }
+        for profile_key in [None, Some(vec![]), Some(vec![1; 31])] {
+            assert!(made(DataMessage {
+                profile_key,
+                ..timed()
+            })
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn no_contact_is_made_for_a_group_or_a_copy_of_an_own_message() {
+        let of = |thread| contact_with_timer(&thread, aci(OWN), &timed());
+        assert!(of(Thread::Group([7; 32])).is_none());
+        assert!(of(Thread::Contact(aci(NEWCOMER))).is_none());
+    }
+
+    #[test]
+    fn a_profile_does_not_change_the_timer_of_a_stored_contact() {
+        let sender = aci(NEWCOMER);
+        let stored = || contact_with_timer(&Thread::Contact(sender), sender, &timed());
+        let after = |expire_timer| {
+            let message = DataMessage {
+                expire_timer,
+                ..Default::default()
+            };
+            timer_to_save(stored(), &Thread::Group([7; 32]), sender, &message)
+        };
+        assert_eq!(after(None), (60, 3));
+        assert_eq!(after(Some(5)), (60, 3));
+    }
+
+    #[test]
+    fn a_new_contact_takes_the_timer_of_its_own_conversation_only() {
+        let of = |thread, sender| timer_to_save(None, &thread, sender, &timed());
+        let newcomer = aci(NEWCOMER);
+        assert_eq!(of(Thread::Contact(newcomer), newcomer), (60, 3));
+        assert_eq!(of(Thread::Group([7; 32]), newcomer), (0, 0));
+        assert_eq!(of(Thread::Contact(newcomer), aci(OWN)), (0, 0));
+    }
 }

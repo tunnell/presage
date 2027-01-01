@@ -16,6 +16,8 @@ mod content;
 mod data;
 mod error;
 mod protocol;
+#[cfg(test)]
+mod receive_test;
 
 pub use error::SqliteStoreError;
 pub use presage::model::identity::OnNewIdentity;
